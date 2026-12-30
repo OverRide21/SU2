@@ -25,15 +25,12 @@
 # You should have received a copy of the GNU Lesser General Public
 # License along with SU2. If not, see <http://www.gnu.org/licenses/>.
 
-from __future__ import division, print_function, absolute_import
-
-import os
+import csv
 import math
-from numpy import pi
+from pathlib import Path
 from optparse import OptionParser
 import numpy as np
-import libSU2
-import libSU2_mesh
+from SU2.io import Config
 
 # plotting with matplotlib
 try:
@@ -94,6 +91,43 @@ def main():
 # -------------------------------------------------------------------
 #  PROCESS SURFACE ADJOINT
 # -------------------------------------------------------------------
+def marker_order(mesh_filename, marker_name, rows):
+    """Walk a closed 2D SU2 marker from its trailing edge in mesh order."""
+    neighbors = {}
+    with open(mesh_filename) as mesh:
+        for line in mesh:
+            key, _, tag = line.partition("=")
+            if key.strip() == "MARKER_TAG" and tag.strip() == marker_name:
+                break
+        else:
+            raise ValueError(f"Marker {marker_name!r} not found")
+        key, _, count = next(mesh).partition("=")
+        if key.strip() != "MARKER_ELEMS":
+            raise ValueError("Expected MARKER_ELEMS after the marker tag")
+        for _ in range(int(count)):
+            kind, a, b = map(int, next(mesh).split()[:3])
+            if kind != 3:
+                raise ValueError("Expected line elements on a 2D airfoil")
+            neighbors.setdefault(a, []).append(b)
+            neighbors.setdefault(b, []).append(a)
+
+    if not neighbors or any(len(adj) != 2 for adj in neighbors.values()):
+        raise ValueError("Expected a closed airfoil marker")
+    if neighbors.keys() - rows.keys():
+        raise ValueError("Surface CSV is missing points from the requested marker")
+
+    start = max(neighbors, key=lambda point: float(rows[point]["x"]))
+    order = [start]
+    previous, current = start, neighbors[start][0]
+    while current != start:
+        order.append(current)
+        a, b = neighbors[current]
+        previous, current = current, b if a == previous else a
+    if len(order) != len(neighbors):
+        raise ValueError("Expected a single connected airfoil")
+    return order
+
+
 def process_surface_adjoint(
     config_filename, filter_type="LAPLACE", marker_name="airfoil", chord_length=1.0
 ):
@@ -110,61 +144,36 @@ def process_surface_adjoint(
     smth_len = 0.05  # percent chord smoothing window length
     lapl_len = 1e-4  # laplace smoothing parameter
 
-    # read config file
-    config_data = libSU2.Get_ConfigParams(config_filename)
-    surface_filename = config_data["SURFACE_ADJ_FILENAME"] + ".csv"
-    print(surface_filename)
-    mesh_filename = config_data["MESH_FILENAME"]
-    gradient = config_data["OBJECTIVE_FUNCTION"]
-
-    print("Config filename = %s" % config_filename)
-    print("Surface filename = %s" % surface_filename)
-    print("Filter Type = %s" % filter_type)
-
-    # read adjoint data
-    adj_data = np.genfromtxt(
-        surface_filename, dtype=float, delimiter=",", skip_header=1
+    config = Config(config_filename)
+    surface_filename = Path(
+        config.get("SURFACE_ADJ_FILENAME", "surface_adjoint") + ".csv"
     )
+    with surface_filename.open(newline="") as source:
+        header = source.readline()
+        fields = next(csv.reader([header], skipinitialspace=True))
+        reader = csv.DictReader(source, fieldnames=fields, skipinitialspace=True)
+        if not fields or not {"PointID", "x", "y", "Surface_Sensitivity"}.issubset(
+            fields
+        ):
+            raise ValueError("Expected a 2D SU2 adjoint SURFACE_CSV file")
+        data = list(reader)
 
-    # read mesh data
-    mesh_data = libSU2_mesh.Read_Mesh(mesh_filename)
-
-    # proces adjoint data
-    P = adj_data[:, 0].astype(int)
-    X = adj_data[:, 6].copy()
-    Y = adj_data[:, 7].copy()
-    Sens = adj_data[:, 1].copy()
-    PsiRho = adj_data[:, 2].copy()
-    I = np.arange(len(P))  # Restore the input order after filtering.
-
-    # store in dict by point index
-    adj_data_dict = dict(zip(P, zip(X, Y, Sens, PsiRho, I)))
-
-    # sort airfoil points
-    iP_sorted, _ = libSU2_mesh.sort_Airfoil(mesh_data, marker_name)
-    assert len(iP_sorted) == len(P)
-
-    # rebuild airfoil loop
-    i = 0
-    for this_P in iP_sorted:
-        # the adjoint data entry
-        this_adj_data = adj_data_dict[this_P]
-        # re-sort
-        P[i] = this_P
-        X[i] = this_adj_data[0]
-        Y[i] = this_adj_data[1]
-        Sens[i] = this_adj_data[2]
-        PsiRho[i] = this_adj_data[3]
-        I[i] = this_adj_data[4]
-        # next
-        i = i + 1
-    #: for each point
+    rows = {int(row["PointID"]): row for row in data}
+    if len(rows) != len(data):
+        raise ValueError("Duplicate PointID in surface CSV")
+    order = marker_order(config["MESH_FILENAME"], marker_name, rows)
+    X, Y, Sens = np.array(
+        [[rows[i][key] for key in ("x", "y", "Surface_Sensitivity")] for i in order],
+        dtype=float,
+    ).T
 
     # calculate arc length
     S = np.sqrt(np.diff(X) ** 2 + np.diff(Y) ** 2) / chord_length
+    if not np.all(np.isfinite(S) & (S > 0)):
+        raise ValueError("Expected positive, finite spacing between airfoil points")
     S = np.cumsum(np.hstack([0, S]))
 
-    # tail trucating, by arc length
+    # Clip the trailing edge by arc length
     I_clip_lo = S < S[0] + c_clip
     I_clip_hi = S > S[-1] - c_clip
     S_clip = S.copy()
@@ -172,22 +181,15 @@ def process_surface_adjoint(
     Sens_clip[I_clip_hi] = Sens_clip[I_clip_hi][0]
     Sens_clip[I_clip_lo] = Sens_clip[I_clip_lo][-1]
 
-    # some edge length statistics
-    dS_clip = np.diff(S_clip)
-    min_dS = np.min(dS_clip)
-    mean_dS = np.mean(dS_clip)
-    max_dS = np.max(dS_clip)
-    # print 'min_dS = %.4e ; mean_dS = %.4e ; max_dS = %.4e' % ( min_dS , mean_dS , max_dS )
-
     # --------------------------------------------
     #  APPLY FILTER
 
     if filter_type == "FOURIER":
-        Freq_notch = [1 / max_dS, np.inf]  # the notch frequencies
+        Freq_notch = [1 / np.max(np.diff(S_clip)), np.inf]  # the notch frequencies
         Sens_filter, Frequency, Power = fft_filter(
             S_clip, Sens_clip, Freq_notch, fft_copy
         )
-        # Sens_filter = smooth(S_clip,Sens_filter, 0.03,'blackman') # post smoothing
+        # Sens_filter = window(S_clip,Sens_filter, 0.03,'blackman') # post smoothing
 
     elif filter_type == "WINDOW":
         Sens_filter = window(S_clip, Sens_clip, smth_len, "blackman")
@@ -196,10 +198,10 @@ def process_surface_adjoint(
         Sens_filter = laplace(S_clip, Sens_clip, lapl_len)
 
     elif filter_type == "SHARPEN":
-        Sens_smooth = smooth(
+        Sens_smooth = window(
             S_clip, Sens_clip, smth_len / 5, "blackman"
         )  # pre smoothing
-        Sens_smoother = smooth(S_clip, Sens_smooth, smth_len, "blackman")
+        Sens_smoother = window(S_clip, Sens_smooth, smth_len, "blackman")
         Sens_filter = Sens_smooth + (Sens_smooth - Sens_smoother)  # sharpener
     else:
         raise Exception("unknown filter type")
@@ -210,7 +212,7 @@ def process_surface_adjoint(
     if pylab_imported:
 
         # start plot
-        fig = plt.figure(gradient)
+        fig = plt.figure(config.get("OBJECTIVE_FUNCTION", "Surface sensitivity"))
         plt.clf()
         # if not fig.axes:          # for comparing two filter calls
         # plt.subplot(1,1,1)
@@ -233,7 +235,7 @@ def process_surface_adjoint(
         # ax.lines[0].set_dashes(seq)
         # ax.lines[1].set_dashes(seq)
 
-        plot_filename = os.path.splitext(surface_filename)[0] + ".png"
+        plot_filename = surface_filename.stem + ".png"
         plt.savefig("Sens_" + plot_filename, dpi=300)
 
         # zoom in
@@ -264,53 +266,21 @@ def process_surface_adjoint(
     # --------------------------------------------
     #  SAVE SURFACE FILE
 
-    # reorder back to input surface points
-    Sens_out = np.zeros(len(S))
-    Sens_out[I] = Sens_filter  # left over from sort
-    adj_data[:, 1] = Sens_out
+    # Update only the selected marker, retaining the original CSV row and field order.
+    for point, value in zip(order, Sens_filter):
+        rows[point]["Surface_Sensitivity"] = f"{value:.16e}"
 
-    # get surface header
-    surface_orig = open(surface_filename, "r")
-    header = surface_orig.readline()
-    surface_orig.close()
-
-    # get list of prefix names
-    prefix_names = libSU2.get_AdjointPrefix(None)
-    prefix_names = prefix_names.values()
-
-    # add filter prefix, before adjoint prefix
-    surface_filename_split = surface_filename.rstrip(".csv").split("_")
-    if surface_filename_split[-1] in prefix_names:
-        surface_filename_split = (
-            surface_filename_split[0:-1] + ["filtered"] + [surface_filename_split[-1]]
-        )
-    else:
-        surface_filename_split = surface_filename_split + ["filtered"]
-    surface_filename_new = "_".join(surface_filename_split) + ".csv"
-
-    # write filtered surface file (only updates Sensitivity)
-    surface_new = open(surface_filename_new, "w")
-    surface_new.write(header)
-    for row in adj_data:
-        for i, value in enumerate(row):
-            if i > 0:
-                surface_new.write(", ")
-            if i == 0:
-                surface_new.write("%i" % value)
-            else:
-                surface_new.write("%.16e" % value)
-        surface_new.write("\n")
-    surface_new.close()
+    output = surface_filename.with_name(surface_filename.stem + "_filtered.csv")
+    with output.open("w", newline="") as target:
+        writer = csv.DictWriter(target, fieldnames=fields, lineterminator="\n")
+        target.write(header)
+        writer.writerows(data)
 
     print("")
     print("----------------- Exit Success (Process Surface Adjoint) ----------------")
     print("")
 
 
-#: def process_surface_adjoint()
-
-
-# -------------------------------------------------------------------
 #  LAPLACIAN SMOOTHING
 # -------------------------------------------------------------------
 
@@ -412,7 +382,6 @@ def fft_filter(t, x, n, c=1):
     # choose sampling frequency
     min_dt = np.min(np.diff(t))
     Ts = min_dt / 2
-    Fs = 1 / Ts
 
     # interpolate to constant spacing
     nt_lin = int(t[-1] / Ts)
@@ -433,39 +402,10 @@ def fft_filter(t, x, n, c=1):
     nxtpow2 = int(math.log(nt, 2)) + 1  # next power of 2
     nfft = 2**nxtpow2  # fft efficiency
     P = np.fft.rfft(x_lin, nfft)  # the transform
-    a = np.angle(P)  # complex
-    p = np.absolute(P)  # complex
-    p = p / nt  # normalize
-    p = 2 * p[0 : (nfft / 2)]  # symmetric
-    a = a[0 : (nfft / 2)]  # symmetric
+    Freq = np.fft.rfftfreq(nfft, d=Ts)
+    P[(Freq > n[0]) & (Freq < n[1])] = 0
+    Pow = 2 * np.abs(P) / nt
 
-    # frequency domain
-    F = np.arange(0, nfft / 2) * Fs / nfft
-
-    # for return
-    Freq = F.copy()
-
-    # --------------------------------------------------
-    #  THE NOTCH FILTER
-
-    # filter multiplier
-    k = np.ones(nfft / 2)
-
-    # clip power within notch frequencies
-    I_fil = np.logical_and(F > n[0], F < n[1])
-    k[I_fil] = 0.0
-
-    # change the power spectrum
-    p = p * k
-
-    # For Return
-    Pow = p.copy()
-
-    # untransform
-    p = p * nt / 2.0
-    p = np.hstack([p, p[::-1]])
-    a = np.hstack([a, -a[::-1]])
-    P = p * (np.cos(a) + 1j * np.sin(a))
     y_lin = np.fft.irfft(P, nfft)  # the inverse transform
     y_lin = y_lin[0:nt]
 
@@ -517,7 +457,7 @@ def window(t, x, window_delta, window="hanning"):
     x_lin = np.interp(t_lin, t, x)
 
     # window sample length
-    window_len = int(window_delta / Ts)
+    window_len = max(1, int(window_delta / Ts))
 
     # padding
     s = np.r_[x_lin[window_len - 1 : 0 : -1], x_lin, x_lin[-1:-window_len:-1]]
@@ -526,7 +466,11 @@ def window(t, x, window_delta, window="hanning"):
     if window == "flat":  # moving average
         w = np.ones(window_len, "d")
     else:
-        w = eval("np." + window + "(window_len)")
+        w = getattr(np, window)(window_len)
+
+    # A two-point Blackman or Hann window has no nonzero interior.
+    if window_len == 2 and np.allclose(w, 0):
+        return x.copy()
 
     # the filter
     y_lin = np.convolve(w / w.sum(), s, mode="valid")
